@@ -1,0 +1,29 @@
+# Managed project workflow profile for Baton (`baton wf`, `baton init`, `baton workflow sync`).
+schema_version: 1
+project:
+    name: zen_mobile
+    default_branch: main
+    tech_stack:
+        - android
+        - kotlin
+remotes:
+    primary: origin
+    ci_mirror: forgejo
+paths:
+    worktree_dir: .worktree
+    plan_dir: docs/superpowers/specs
+    review_reports_dir: test-results/reviews
+    dev_rules: docs/dev-rules/README.md
+commands:
+    execution_policy: forgejo-ci-only
+    execution_note: 宿主机未安装 Android SDK，构建与 JVM 单测统一经 K3s 隔离 CI 容器（scripts/ops/pre-merge-gate.sh / Forgejo CI）执行；真机 Appium E2E 仅在连接真机 bc72 时手动运行。
+    build: ./gradlew --no-daemon :app:assembleDebug
+    test_targeted: ./gradlew --no-daemon :app:testDebugUnitTest
+    test_full: ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+    lint: git diff --check
+defaults:
+    dev_review_rounds: 3
+    design_review_rounds: 3
+review: {}
+workflow_overlay:
+    dir: docs/workflow

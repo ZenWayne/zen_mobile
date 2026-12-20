@@ -1,0 +1,128 @@
+name: Sync main to Forgejo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-main-to-forgejo
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:gh-sync
+
+      - name: Push main to Forgejo
+        env:
+          FORGEJO_USER: wayne
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          FORGEJO_HOST: http://100.121.231.24:3001
+          FORGEJO_REPO: wayne/zen_mobile.git
+        run: |
+          set -euo pipefail
+          FORGEJO_HOST="${FORGEJO_HOST%/}"
+          AUTH_HEADER=$(printf '%s:%s' "$FORGEJO_USER" "$FORGEJO_TOKEN" | base64 -w0)
+          printf '::add-mask::%s\n' "$AUTH_HEADER"
+          git -c "http.${FORGEJO_HOST}/.extraHeader=Authorization: Basic ${AUTH_HEADER}" \
+            push "${FORGEJO_HOST}/${FORGEJO_REPO}" \
+            "HEAD:refs/heads/main"
+
+      - name: Verify pre-merge tree or dispatch Forgejo CI
+        env:
+          FORGEJO_USER: wayne
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          FORGEJO_HOST: http://100.121.231.24:3001
+          FORGEJO_REPO: wayne/zen_mobile.git
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          EVENT_FORCED: ${{ github.event.forced }}
+          LS_REMOTE_TIMEOUT_SEC: '15'
+        run: |
+          set -euo pipefail
+          FORGEJO_HOST="${FORGEJO_HOST%/}"
+          FORGEJO_REPO_SLUG="${FORGEJO_REPO%.git}"
+          AUTH_HEADER=$(printf '%s:%s' "$FORGEJO_USER" "$FORGEJO_TOKEN" | base64 -w0)
+          printf '::add-mask::%s\n' "$AUTH_HEADER"
+
+          HEAD_SHA="$(git rev-parse --verify HEAD | tr '[:upper:]' '[:lower:]')"
+          TREE_SHA="$(git rev-parse --verify 'HEAD^{tree}' | tr '[:upper:]' '[:lower:]')"
+          TREE_SHA_12="${TREE_SHA:0:12}"
+          VERIFIED_REF="refs/ci-verified/quality/${TREE_SHA}"
+
+          BEFORE_SHA=""
+          if [ "${EVENT_NAME:-}" = "push" ] && [ "${EVENT_FORCED:-false}" != "true" ]; then
+            candidate_before="$(printf '%s' "${EVENT_BEFORE:-}" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$candidate_before" =~ ^[0-9a-f]{40,64}$ ]] && [[ ! "$candidate_before" =~ ^0+$ ]] \
+              && git rev-parse --verify --quiet "${candidate_before}^{commit}" >/dev/null \
+              && git merge-base --is-ancestor "$candidate_before" "$HEAD_SHA" >/dev/null 2>&1; then
+              BEFORE_SHA="$candidate_before"
+            fi
+          fi
+
+          VERIFIED="false"
+          ls_out=""
+          ls_rc=0
+          ls_out="$(GIT_TERMINAL_PROMPT=0 timeout "${LS_REMOTE_TIMEOUT_SEC}s" git \
+            -c "http.${FORGEJO_HOST}/.extraHeader=Authorization: Basic ${AUTH_HEADER}" \
+            ls-remote -- "${FORGEJO_HOST}/${FORGEJO_REPO}" "$VERIFIED_REF" 2>&1)" || ls_rc=$?
+
+          if [ "$ls_rc" -eq 0 ]; then
+            while IFS= read -r line; do
+              if [[ "$line" =~ ^[0-9a-fA-F]{40,64}[[:space:]]+(.+)$ ]] && [ "${BASH_REMATCH[1]}" = "$VERIFIED_REF" ]; then
+                VERIFIED="true"
+                break
+              fi
+            done <<< "$ls_out"
+          else
+            safe_err="$(printf '%s' "$ls_out" | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g')"
+            echo "WARN: git ls-remote failed (rc=${ls_rc}); fail-closed dispatching quality.yml: ${safe_err}"
+          fi
+
+          HEAD_SHA="$HEAD_SHA" TREE_SHA_12="$TREE_SHA_12" BEFORE_SHA="$BEFORE_SHA" \
+          VERIFIED="$VERIFIED" FORGEJO_HOST="$FORGEJO_HOST" FORGEJO_REPO_SLUG="$FORGEJO_REPO_SLUG" \
+          python3 - <<'PY'
+          import json, os, urllib.request
+          host = os.environ["FORGEJO_HOST"].rstrip("/")
+          repo_slug = os.environ["FORGEJO_REPO_SLUG"].strip("/")
+          headers = {
+              "Authorization": f"token {os.environ['FORGEJO_TOKEN'].strip()}",
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+          }
+          if os.environ.get("VERIFIED") == "true":
+              url = f"{host}/api/v1/repos/{repo_slug}/statuses/{os.environ['HEAD_SHA']}"
+              payload = {
+                  "state": "success",
+                  "context": "quality",
+                  "description": f"Pre-merge verified (tree {os.environ['TREE_SHA_12']})",
+              }
+          else:
+              url = f"{host}/api/v1/repos/{repo_slug}/actions/workflows/quality.yml/dispatches"
+              inputs = {"source_ref": os.environ["HEAD_SHA"]}
+              if os.environ.get("BEFORE_SHA"):
+                  inputs["before_sha"] = os.environ["BEFORE_SHA"]
+              payload = {"ref": "main", "inputs": inputs}
+          req = urllib.request.Request(
+              url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              assert 200 <= resp.getcode() < 300
+              print(f"Forgejo sync action succeeded: HTTP {resp.getcode()} ({'verified-status' if os.environ.get('VERIFIED') == 'true' else 'workflow_dispatch'})")
+          PY

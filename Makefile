@@ -79,7 +79,7 @@ e2e: reset-device
 
 # ── Build & install ───────────────────────────────────────────────────────────
 
-.PHONY: aar build install install-bc72 build-install
+.PHONY: aar aar-publish build install install-bc72 build-install
 
 # Copy the agentflow AAR (built by zen/android-inference Bazel) into app/libs.
 aar:
@@ -91,6 +91,12 @@ aar:
 	mkdir -p app/libs
 	cp $(AAR_SRC) $(AAR_DST)
 	@echo "→ AAR staged -> $(AAR_DST)"
+
+# Publish app/libs/agentflow-android.aar to Forgejo Release and update deploy/ci/agentflow-aar.json.
+# Usage: FORGEJO_TOKEN=... make aar-publish AAR_VERSION=0.1.0
+AAR_VERSION ?= 0.1.0
+aar-publish:
+	python3 deploy/ci/publish_aar.py --version $(AAR_VERSION)
 
 build: aar
 	./gradlew :app:assembleDebug

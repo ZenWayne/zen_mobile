@@ -1,0 +1,80 @@
+# Dedicated K3s Forgejo CI image for zen_mobile (Android / Kotlin / Compose / Chaquopy 17).
+# Pre-installs:
+#   - Python 3.14 (matches app/build.gradle.kts chaquopy.defaultConfig.version = "3.14")
+#   - OpenJDK 17 (matches JavaVersion.VERSION_17 / kotlinOptions.jvmTarget = "17")
+#   - Android SDK Command-Line Tools + platforms;android-35 + build-tools;35.0.0 + platform-tools
+#   - Gradle 8.13 (matches gradle/wrapper/gradle-wrapper.properties)
+#   - Node.js 20 (for tests/appium JS syntax verification)
+#   - tini, git, curl, unzip, ca-certificates, tzdata
+
+ARG PYTHON_IMAGE=docker.io/library/python:3.14-bookworm
+ARG JDK_IMAGE=docker.io/library/eclipse-temurin:17-jdk-jammy
+ARG NODE_IMAGE=docker.io/library/node:20-bookworm-slim
+ARG ANDROID_CMDLINE_TOOLS_URL=https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+
+FROM ${JDK_IMAGE} AS jdk-runtime
+FROM ${NODE_IMAGE} AS node-runtime
+
+FROM ${PYTHON_IMAGE}
+
+ARG ANDROID_CMDLINE_TOOLS_URL
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    JAVA_HOME=/opt/java/openjdk \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    PATH="/opt/java/openjdk/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:${PATH}"
+
+COPY --from=jdk-runtime /opt/java/openjdk /opt/java/openjdk
+COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        file \
+        git \
+        tini \
+        tzdata \
+        unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p "${ANDROID_HOME}/cmdline-tools" \
+    && curl -fsSL "${ANDROID_CMDLINE_TOOLS_URL}" -o /tmp/cmdline-tools.zip \
+    && unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools" \
+    && mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" \
+    && rm -f /tmp/cmdline-tools.zip \
+    && yes | sdkmanager --sdk_root="${ANDROID_HOME}" --licenses >/dev/null \
+    && sdkmanager --sdk_root="${ANDROID_HOME}" \
+        "platform-tools" \
+        "platforms;android-35" \
+        "build-tools;35.0.0" \
+    && chmod -R a+rX "${ANDROID_HOME}"
+
+ARG GRADLE_VERSION=8.13
+ENV GRADLE_HOME=/opt/gradle/gradle-${GRADLE_VERSION} \
+    PATH="/opt/gradle/gradle-${GRADLE_VERSION}/bin:${PATH}"
+
+RUN mkdir -p /opt/gradle \
+    && (curl --http1.1 -fsSL --retry 3 --retry-delay 2 \
+          "https://mirrors.cloud.tencent.com/gradle/gradle-${GRADLE_VERSION}-bin.zip" \
+          -o /tmp/gradle.zip \
+        || curl --http1.1 -fsSL --retry 5 --retry-delay 3 \
+          "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+          -o /tmp/gradle.zip) \
+    && unzip -q /tmp/gradle.zip -d /opt/gradle \
+    && rm -f /tmp/gradle.zip \
+    && chmod -R a+rX /opt/gradle
+
+RUN printf 'export JAVA_HOME=%s\nexport ANDROID_HOME=%s\nexport ANDROID_SDK_ROOT=%s\nexport GRADLE_HOME=%s\nexport PATH="%s/bin:%s/bin:%s/cmdline-tools/latest/bin:%s/platform-tools:$PATH"\n' \
+        "${JAVA_HOME}" "${ANDROID_HOME}" "${ANDROID_SDK_ROOT}" "${GRADLE_HOME}" "${JAVA_HOME}" "${GRADLE_HOME}" "${ANDROID_HOME}" "${ANDROID_HOME}" \
+        > /etc/profile.d/android-jdk.sh \
+    && java -version \
+    && gradle --version \
+    && python3 --version \
+    && node --version \
+    && git --version \
+    && sdkmanager --sdk_root="${ANDROID_HOME}" --list_installed
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
