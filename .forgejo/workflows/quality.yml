@@ -1,0 +1,262 @@
+name: ZenMobile CI
+run-name: quality · ${{ inputs.source_ref || github.sha }}
+
+on:
+  # Option A (dual-remote GitHub -> Forgejo sync):
+  # Main pushes are synced by `.github/workflows/sync-main-to-forgejo.yml`, which
+  # checks `refs/ci-verified/quality/<tree_sha>` and either posts commit status
+  # `quality=success` directly (zero redundant main Action) or dispatches this
+  # workflow via `workflow_dispatch` (fail-closed). Do NOT add `on.push` with
+  # `paths` or `paths-ignore` here.
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Optional Forgejo Actions K3s-native runner label override (default: k3s-local)'
+        type: string
+        required: false
+        default: ''
+      source_ref:
+        description: 'Optional ref or full commit SHA to check out (defaults to event ref)'
+        type: string
+        required: false
+      before_sha:
+        description: 'Optional ancestor commit SHA for scoped change classification on main fallback dispatch'
+        type: string
+        required: false
+
+concurrency:
+  # Dispatched main fallback runs MUST keep cancel-in-progress false so consecutive
+  # main commits serialize without cancelling earlier commits (Baton MergeWorker
+  # treats cancelled required `quality` runs as failures and may trip the Master CI
+  # circuit breaker). Pull requests cancel superseded commits to save runner capacity.
+  group: zen-mobile-quality-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', inputs.source_ref || github.sha) || format('pr-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CI: 'true'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  classify:
+    name: classify
+    runs-on: ${{ inputs.runner || vars.CI_RUNNER_LABEL || 'k3s-local' }}
+    timeout-minutes: 5
+    outputs:
+      premerge_verified: ${{ steps.premerge.outputs.premerge_verified }}
+      skip_quality: ${{ steps.classify.outputs.skip_quality }}
+      fallback: ${{ steps.classify.outputs.fallback }}
+      fallback_reason: ${{ steps.classify.outputs.fallback_reason }}
+      domains: ${{ steps.classify.outputs.domains }}
+      run_android: ${{ steps.classify.outputs.run_android }}
+      run_appium: ${{ steps.classify.outputs.run_appium }}
+      run_ci: ${{ steps.classify.outputs.run_ci }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || '' }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check pre-merge verified tree
+        id: premerge
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          python3 deploy/ci/check_premerge_verified.py \
+            --suite quality \
+            --event-name "$EVENT_NAME" \
+            --ref "$GIT_REF" \
+            --github-output "$GITHUB_OUTPUT" 2>&1 | tee test-results/classify.log
+
+      - name: Classify changes and check diff hygiene
+        id: classify
+        if: steps.premerge.outputs.premerge_verified != 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          INPUT_BEFORE_SHA: ${{ inputs.before_sha }}
+          EVENT_FORCED: ${{ github.event.forced }}
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          git diff --check
+          BASE_SHA=""
+          CLASSIFY_MODE="auto"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            BASE_SHA="$PUSH_BEFORE_SHA"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "${INPUT_BEFORE_SHA:-}" ]; then
+            if [[ "$INPUT_BEFORE_SHA" != -* ]] && ! [[ "$INPUT_BEFORE_SHA" =~ ^0{7,}$ ]] \
+              && git rev-parse --verify --quiet "${INPUT_BEFORE_SHA}^{commit}" >/dev/null \
+              && git merge-base --is-ancestor "$INPUT_BEFORE_SHA" HEAD >/dev/null 2>&1; then
+              BASE_SHA="$INPUT_BEFORE_SHA"
+              CLASSIFY_MODE="scoped"
+            else
+              echo "WARN: ignoring invalid/non-ancestor before_sha; falling back to conservative full classification"
+            fi
+          fi
+          FORCED_FLAG=""
+          if [ "${EVENT_FORCED:-false}" = "true" ]; then
+            FORCED_FLAG="--forced"
+          fi
+          python3 deploy/ci/change_classifier.py \
+            --base-sha "$BASE_SHA" \
+            --head-sha HEAD \
+            --mode "$CLASSIFY_MODE" \
+            ${FORCED_FLAG} \
+            --github-output "$GITHUB_OUTPUT" 2>&1 | tee -a test-results/classify.log
+
+  android_quality:
+    name: android-quality
+    needs: [classify]
+    if: needs.classify.outputs.premerge_verified != 'true' && needs.classify.outputs.skip_quality != 'true'
+    runs-on: ${{ inputs.runner || vars.CI_RUNNER_LABEL || 'k3s-local' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || '' }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Run isolated K3s Android quality Job
+        env:
+          CI_IMAGE_ANDROID: ${{ vars.CI_IMAGE_ANDROID || '127.0.0.1:30500/zen-mobile-ci:v2' }}
+          CI_DEPS_CACHE_PVC: ${{ vars.CI_DEPS_CACHE_PVC || 'vm-ci-deps-cache' }}
+          FORGEJO_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: http://forgejo.vm-forgejo.svc.cluster.local:3000
+          CI_RUN_ANDROID: ${{ needs.classify.outputs.run_android }}
+          CI_RUN_APPIUM: ${{ needs.classify.outputs.run_appium }}
+          CI_RUN_CI: ${{ needs.classify.outputs.run_ci }}
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          python3 deploy/ci/k3s_ci_job.py \
+            --job android-quality \
+            --image "$CI_IMAGE_ANDROID" \
+            --workspace . \
+            --output test-results \
+            --namespace vm-ci \
+            --cache-pvc "$CI_DEPS_CACHE_PVC" \
+            --cache-mount /ci-coordination \
+            --timeout 1500 \
+            --cpu-limit 4 \
+            --memory-limit 4Gi \
+            --passthrough-env HTTP_PROXY \
+            --passthrough-env HTTPS_PROXY \
+            --passthrough-env http_proxy \
+            --passthrough-env https_proxy \
+            --passthrough-env NO_PROXY \
+            --passthrough-env no_proxy \
+            --passthrough-env FORGEJO_TOKEN \
+            --passthrough-env FORGEJO_SERVER_URL \
+            --passthrough-env CI_RUN_ANDROID \
+            --passthrough-env CI_RUN_APPIUM \
+            --passthrough-env CI_RUN_CI \
+            --command-file deploy/ci/run_quality_in_pod.sh
+
+      - name: Upload Android quality logs and JUnit reports
+        if: always()
+        uses: actions/upload-artifact@v3
+        with:
+          name: android-quality-results
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  quality:
+    name: quality
+    needs: [classify, android_quality]
+    if: always() && !cancelled() && needs.classify.result != 'cancelled' && needs.android_quality.result != 'cancelled'
+    runs-on: ${{ inputs.runner || vars.CI_RUNNER_LABEL || 'k3s-local' }}
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || '' }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Enforce upstream gate
+        run: |
+          set -euo pipefail
+          echo "classify=${{ needs.classify.result }} android_quality=${{ needs.android_quality.result }}"
+          if [[ "${{ needs.classify.result }}" != "success" ]]; then
+            echo "ERROR: classify failed: ${{ needs.classify.result }}" >&2
+            exit 1
+          fi
+          if [[ "${{ needs.android_quality.result }}" != "success" && "${{ needs.android_quality.result }}" != "skipped" ]]; then
+            echo "ERROR: android_quality failed: ${{ needs.android_quality.result }}" >&2
+            exit 1
+          fi
+
+      - name: Publish verified tree ref
+        if: success() && needs.classify.outputs.premerge_verified != 'true'
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+          FORGEJO_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TREE_SHA="$(git rev-parse --verify --quiet 'HEAD^{tree}' | tr '[:upper:]' '[:lower:]')"
+          VERIFIED_REF="refs/ci-verified/quality/${TREE_SHA}"
+          SERVER_URL="${FORGEJO_SERVER_URL%/}"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$FORGEJO_TOKEN" | base64 | tr -d '\n')"
+          printf '::add-mask::%s\n' "$AUTH_HEADER"
+          if ! push_out="$(GIT_TERMINAL_PROMPT=0 timeout 15s git \
+            -c "http.${SERVER_URL}/.extraHeader=Authorization: Basic ${AUTH_HEADER}" \
+            push --no-verify -- "${SERVER_URL}/${FORGEJO_REPOSITORY}.git" "+HEAD:${VERIFIED_REF}" 2>&1)"; then
+            safe_out="$(printf '%s' "$push_out" | sed -E 's#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g')"
+            echo "WARN: failed to publish ${VERIFIED_REF} (non-blocking): ${safe_out}"
+          else
+            echo "Published ${VERIFIED_REF}"
+          fi
+
+      - name: Report commit status for workflow_dispatch
+        if: always() && github.event_name == 'workflow_dispatch'
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          FORGEJO_API_URL: ${{ github.api_url }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+          FORGEJO_REPOSITORY: ${{ github.repository }}
+          FORGEJO_RUN_ID: ${{ github.run_id }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          TARGET_SHA="$(git rev-parse --verify HEAD | tr '[:upper:]' '[:lower:]')"
+          STATUS_STATE="failure"
+          [ "${JOB_STATUS}" = "success" ] && STATUS_STATE="success"
+          TARGET_SHA="$TARGET_SHA" STATUS_STATE="$STATUS_STATE" python3 - <<'PY'
+          import json, os, urllib.request
+          payload = {
+              "state": os.environ["STATUS_STATE"],
+              "context": "quality",
+              "description": "Quality gate passed" if os.environ["STATUS_STATE"] == "success" else "Quality gate failed",
+          }
+          if os.environ.get("FORGEJO_SERVER_URL") and os.environ.get("FORGEJO_RUN_ID"):
+              payload["target_url"] = (
+                  f"{os.environ['FORGEJO_SERVER_URL'].rstrip('/')}/"
+                  f"{os.environ['FORGEJO_REPOSITORY']}/actions/runs/{os.environ['FORGEJO_RUN_ID']}"
+              )
+          req = urllib.request.Request(
+              f"{os.environ['FORGEJO_API_URL'].rstrip('/')}/repos/{os.environ['FORGEJO_REPOSITORY']}/statuses/{os.environ['TARGET_SHA']}",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Authorization": f"token {os.environ['FORGEJO_TOKEN']}",
+                  "Content-Type": "application/json",
+              },
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as resp:
+              assert 200 <= resp.getcode() < 300
+          PY

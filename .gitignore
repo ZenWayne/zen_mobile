@@ -27,3 +27,8 @@ app/libs/
 
 # Node test dependencies (npm install regenerates)
 tests/appium/node_modules/
+.baton/bin/
+
+# Python bytecode
+__pycache__/
+*.pyc
